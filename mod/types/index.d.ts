@@ -13,6 +13,8 @@ export type Phase =
 /** One open Claude session, as the sessions pane lists it. */
 export type VoiceSession = {
   id: string
+  /** Its number, kept for good: the same in every list, in speech and in «Клод, сессия n». */
+  n: number
   /** `project · branch` (Desktop's titles are not readable by mods); a short id added when two share it. */
   name: string
   isSelf: boolean
@@ -26,7 +28,7 @@ export type VoiceSession = {
 
 /** What the band shows beside the phase. */
 export type BandView = {
-  /** The line the listener speaks (`listener/said`). */
+  /** The line the listener speaks (its `speaking` line's `said`). */
   said: string
   /** The listener's last stderr line when it died. */
   err: string
