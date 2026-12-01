@@ -147,7 +147,7 @@ test('voice goes to the session chosen with /claude-voice-to, through its inbox'
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
   // Another session with the mod, alive, in the same registry.
   const reg = file('/aaa.json')![0].replace(/\/aaa\.json$/, '')
-  files.set(`${reg}/bbb.json`, JSON.stringify({ id: 'bbb', folder: 'other', label: 'вторая', seen: 1_000 }))
+  files.set(`${reg}/bbb.json`, JSON.stringify({ id: 'bbb', folder: 'other', label: 'вторая', seen: 1_000, n: 2 }))
 
   const listed = await $.command.run(voiceTo(''))
   expect(listed.text).toContain('other')
@@ -212,7 +212,7 @@ test('a session submits what lands in its inbox, not what waited there before it
   for (let i = 0; i < 20; i++) await (await $.ui.mount(BAND)).unmount()
 })
 
-test("a reply's 🔊 line goes to the listener to speak; a reply without one, a subagent's or an aborted one does not", async ($, on) => {
+test("a reply's 🔊 line is queued for the listener, with this session's number once another is open; a reply without one, a subagent's or an aborted one is not", async ($, on) => {
   const { file, files } = engine(on)
   on('process.spawn', async function* () {
     await new Promise(() => {})
@@ -222,16 +222,43 @@ test("a reply's 🔊 line goes to the listener to speak; a reply without one, a 
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
   const end = (answer: string, more = {}) =>
     $.turn.complete({ answer, reason: 'answer', durationMs: 1, isAborted: false, turnId: 't', ...more } as never)
+  // One file per reply, named by its time (13 digits, so names sort by time) and session.
+  const queued = () => JSON.parse(file('/listener/sessions/say/0000000001000-self.json')?.[1] ?? 'null')
 
   await end('🔊 Done, the **tests** pass.\n\nСделал.')
-  expect(file('/listener/say')?.[1]).toBe('Done, the tests pass.')
+  expect(queued()).toEqual({ text: 'Done, the tests pass.' }) // the only session: no number to say
+
+  files.set(`${sessionsDir()}/bbb.json`, JSON.stringify({ id: 'bbb', folder: 'other', label: '', seen: 1_000, n: 2 }))
+  await end('🔊 Second.')
+  expect(queued()).toEqual({ text: 'Second.', n: 1 })
 
   files.clear()
   await end('Просто ответ без строки.')
   await end('🔊 From a subagent.', { agentId: 'a1' })
   await end('🔊 Cut off.', { reason: 'aborted', isAborted: true })
   await end('🔊 По стеку подходит, но я бы пропустил.') // the English voice cannot read it
-  expect(file('/listener/say')).toBe(undefined)
+  expect([...files.keys()].filter(k => k.includes('/say/'))).toEqual([])
+})
+
+test('a session keeps its number across reloads; of two with one number, the one started later takes the next', async ($, on) => {
+  const { files, file, clock } = engine(on)
+  on('process.spawn', async function* () {
+    await new Promise(() => {})
+    return { value: { code: 0, signal: null } }
+  })
+  const reg = sessionsDir()
+  files.set(`${reg}/self.json`, JSON.stringify({ id: 'self', folder: 'proj', label: '', seen: 1, since: 5, n: 4 })) // before the reload
+  files.set(`${reg}/bbb.json`, JSON.stringify({ id: 'bbb', folder: 'other', label: '', seen: 1_000, since: 9, n: 7 }))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  const n = () => JSON.parse(file('/self.json')![1]).n
+  expect(n()).toBe(4)
+
+  // A session started earlier holds 4 too (both took it at the same instant): this one yields.
+  files.set(`${reg}/ccc.json`, JSON.stringify({ id: 'ccc', folder: 'x', label: '', seen: 1_000, since: 1, n: 4 }))
+  clock.tick() // the next heartbeat
+  for (let i = 0; i < 50 && n() === 4; i++) await (await $.ui.mount(BAND)).unmount()
+  expect(n()).toBe(8)
+  for (let i = 0; i < 20; i++) await (await $.ui.mount(BAND)).unmount()
 })
 
 test('«Клод стоп» from the listener aborts the running turn', async ($, on) => {
@@ -279,7 +306,7 @@ test('a voice prompt the engine drops (a Stop pressed while it waited) goes back
   expect(draft).toBe('1, 2, 3')
 })
 
-test('a session is named project · branch, this one first; choosing the mic session is the default', async ($, on) => {
+test('a session is named project · branch and listed by its number; choosing the mic session is the default', async ($, on) => {
   const cwd = '/r/claude-voice/.claude/worktrees/wt1'
   const { files } = engine(on, 'self', false, cwd)
   on('session.repo', () => ({ value: { root: '/r/claude-voice', remote: null, internal: false, name: null } }))
@@ -291,23 +318,24 @@ test('a session is named project · branch, this one first; choosing the mic ses
   files.set(`${cwd}/.git`, 'gitdir: /r/claude-voice/.git/worktrees/wt1\n')
   files.set('/r/claude-voice/.git/worktrees/wt1/HEAD', 'ref: refs/heads/claude/wt1\n')
   // A plain checkout elsewhere, older, already in the registry.
-  files.set(`${sessionsDir()}/old.json`, JSON.stringify({ id: 'old', folder: 'api', project: 'api', branch: 'main', label: 'тест в auth', seen: 1_000, since: 1 }))
+  files.set(`${sessionsDir()}/old.json`, JSON.stringify({ id: 'old', folder: 'api', project: 'api', branch: 'main', label: 'тест в auth', seen: 1_000, since: 1, n: 1 }))
   await $.session.start({ cwd, surface: 'desktop', isInteractive: true })
 
   // A second session on the same branch, newer: told apart by its id.
-  files.set(`${sessionsDir()}/twin1234.json`, JSON.stringify({ id: 'twin1234', folder: 'api', project: 'api', branch: 'main', label: '', seen: 1_000, since: 2 }))
+  files.set(`${sessionsDir()}/twin1234.json`, JSON.stringify({ id: 'twin1234', folder: 'api', project: 'api', branch: 'main', label: '', seen: 1_000, since: 2, n: 3 }))
   files.set(`${sessionsDir()}/owner`, 'old')
 
+  // This session came after `old`: number 2, the same in every session's list.
   const listed = (await $.command.run(voiceTo(''))).text!.split('\n')
   expect(listed).toEqual([
-    '1. claude-voice · wt1 (эта)',
-    '2. api · main (old) (микрофон) ← голос сюда',
+    '1. api · main (old) (микрофон) ← голос сюда',
+    '2. claude-voice · wt1 (эта)',
     '3. api · main (twin)',
   ])
 
   await $.command.run(voiceTo('3'))
   expect(files.get(`${sessionsDir()}/target`)).toBe('twin1234')
-  await $.command.run(voiceTo('2')) // the mic's session: back to the default
+  await $.command.run(voiceTo('1')) // the mic's session: back to the default
   expect(files.get(`${sessionsDir()}/target`)).toBe('')
   // Let the heartbeat's writes finish before the test ends.
   for (let i = 0; i < 20; i++) await (await $.ui.mount(BAND)).unmount()
@@ -335,7 +363,7 @@ test('«Клод, сессия 2» chooses the second session and says so; «с�
     return { isFilled: true }
   })
   const reg = sessionsDir()
-  files.set(`${reg}/bbb.json`, JSON.stringify({ id: 'bbb', folder: 'other', branch: 'claude/fix', label: '', seen: 1_000, since: 5 }))
+  files.set(`${reg}/bbb.json`, JSON.stringify({ id: 'bbb', folder: 'other', branch: 'claude/fix', label: '', seen: 1_000, since: 5, n: 2 }))
   let go!: () => void
   const commands = new Promise<void>(r => (go = r))
   on('process.spawn', async function* () {
@@ -346,16 +374,18 @@ test('«Клод, сессия 2» chooses the second session and says so; «с�
     await new Promise(() => {})
     return { value: { code: 0, signal: null } }
   })
-  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true }) // after bbb: number 3
   go()
+  // The answers are queued like replies, without a session number (the clock stands still here: one file).
+  const said = () => JSON.parse(file('/say/0000000001000-aaa.json')?.[1] ?? '{}')
   // A chain of engine calls per line: wait through engine round trips, not microtasks.
-  for (let i = 0; i < 200 && !file('/listener/say')?.[1]?.startsWith('There is no'); i++) await (await $.ui.mount(BAND)).unmount()
+  for (let i = 0; i < 200 && !said().text?.startsWith('There is no'); i++) await (await $.ui.mount(BAND)).unmount()
   expect(files.get(`${reg}/target`)).toBe('bbb')
   // «Сотри» goes where voice goes: the chosen session clears its own box.
   expect(JSON.parse(files.get(`${reg}/bbb.inbox`)!)).toMatchObject({ cmd: 'clear' })
   expect(fills).toEqual([])
-  expect(file('/listener/say')?.[1]).toBe('There is no session 7. There are 2.')
-  expect(toasts).toEqual(['🎙 Session 2, other, fix.', '🎙 Voice goes to session 2, other, fix.', '🎙 There is no session 7. There are 2.'])
+  expect(said()).toEqual({ text: 'There is no session 7. Open sessions: 2, 3.' })
+  expect(toasts).toEqual(['🎙 Session 2, other, fix.', '🎙 Voice goes to session 2, other, fix.', '🎙 There is no session 7. Open sessions: 2, 3.'])
   for (let i = 0; i < 20; i++) await (await $.ui.mount(BAND)).unmount()
 })
 
@@ -417,17 +447,17 @@ test('choosing a session opens it in Claude Desktop; choosing the shown one clea
     return { value: { code: 0, signal: null } }
   })
   const reg = sessionsDir()
-  files.set(`${reg}/bbb.json`, JSON.stringify({ id: 'bbb', folder: 'other', label: '', seen: 1_000, since: 2 }))
+  files.set(`${reg}/bbb.json`, JSON.stringify({ id: 'bbb', folder: 'other', label: '', seen: 1_000, since: 2, n: 1 }))
   files.set(`${reg}/focused`, 'aaa')
   files.set(`${reg}/desktop-ids.json`, JSON.stringify({ bbb: 'local_b2', aaa: 'local_a1' }))
-  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true }) // after bbb: number 2
 
-  await $.command.run(voiceTo('2')) // bbb: not on screen
+  await $.command.run(voiceTo('1')) // bbb: not on screen
   expect(files.get(`${reg}/target`)).toBe('bbb')
   await until(async () => opened.length > 0)
   expect(opened).toEqual([['cmd', '/c', 'start', '', 'claude://claude.ai/epitaxy/local_b2']])
 
-  await $.command.run(voiceTo('1')) // this one, on screen: the default again, nothing to open
+  await $.command.run(voiceTo('2')) // this one, on screen: the default again, nothing to open
   expect(files.get(`${reg}/target`)).toBe('')
   expect(opened.length).toBe(1)
   for (let i = 0; i < 20; i++) await (await $.ui.mount(BAND)).unmount()

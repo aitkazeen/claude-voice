@@ -35,7 +35,8 @@ const STATUS: Record<Phase, string> = {
 
 // A listener line. `cmd` comes from a voice command (no end word): «Клод, какая сессия»
 // (which), «Клод, сессия три» (session, n), «Клод, сотри» (clear the prompt box).
-type Line = { text?: string; submit?: boolean; status?: string; stop?: boolean; cmd?: 'which' | 'session' | 'clear'; n?: number }
+// `said` comes with status "speaking": the line the listener speaks now.
+type Line = { text?: string; submit?: boolean; status?: string; said?: string; stop?: boolean; cmd?: 'which' | 'session' | 'clear'; n?: number }
 // What each session writes about itself into listener/sessions/<id>.json.
 type Entry = {
   id: string
@@ -44,7 +45,8 @@ type Entry = {
   seen: number
   project?: string
   branch?: string
-  since?: number // when the session first wrote here: the list's order
+  since?: number // when the session first wrote here
+  n?: number // its number in every list and in speech, kept for good (`ownNumber`)
   closed?: boolean
 }
 
@@ -54,6 +56,7 @@ let dir: string | undefined // the listener folder
 let selfId = ''
 let label = ''
 let since = 0
+let num = 0 // this session's number (Entry.n)
 let recTimer: { cancel: () => void } | undefined // ticks the recording's time on the band
 let inboxSeen: number | undefined // seq of the last inbox message taken here
 
@@ -68,6 +71,8 @@ let inboxSeen: number | undefined // seq of the last inbox message taken here
 //   focused     the session Claude Desktop shows; the listener writes it (and
 //               drops `target` when another session is put on screen)
 //   desktop-ids.json  { session id: Desktop's local_ id }, to open one in Desktop
+//   say/<ms, 13 digits>-<id>.json  a line to speak, { text, n? }: any session queues,
+//               the mic's listener speaks them oldest first and deletes them
 // ponytail: $.fs cannot delete, so files of closed sessions stay (a few hundred bytes each).
 const reg = () => `${dir}/sessions`
 
@@ -111,17 +116,14 @@ async function voiceTarget($: EngineInterface) {
 async function refreshSessions($: EngineInterface) {
   if (!dir) return
   const { alive, target, owner, shown } = await voiceTarget($)
-  // This session first, then the others in the order they appeared: a new one
-  // goes last, so the numbers already shown stay. The place is /claude-voice-to's number.
-  const order = alive.sort(
-    (a, b) =>
-      Number(b.id === selfId) - Number(a.id === selfId) || (a.since ?? 0) - (b.since ?? 0) || a.id.localeCompare(b.id),
-  )
+  // By number: the same in every session's list, in speech and in /claude-voice-to.
+  const order = alive.sort((a, b) => (a.n ?? 0) - (b.n ?? 0) || a.id.localeCompare(b.id))
   const names = order.map(where)
-  const list: VoiceSession[] = order.map((e, i) => ({
+  const list: VoiceSession[] = order.map(e => ({
     id: e.id,
+    n: e.n ?? 0, // ponytail: 0 for a session still on a mod without numbers, until it restarts
     // Two sessions on the same branch: tell them apart by their id.
-    name: names.indexOf(names[i]) === names.lastIndexOf(names[i]) ? names[i] : `${names[i]} (${e.id.slice(0, 4)})`,
+    name: names.indexOf(where(e)) === names.lastIndexOf(where(e)) ? where(e) : `${where(e)} (${e.id.slice(0, 4)})`,
     isSelf: e.id === selfId,
     isTarget: e.id === target,
     hasMic: e.id === owner,
@@ -152,11 +154,23 @@ async function gitInfo($: EngineInterface, cwd: string) {
   return { project, branch }
 }
 
+/** This session's number, kept for good (a reload or a Desktop restart reads it back),
+ * unless another live session holds it: of two that took one number at the same
+ * instant, the one started later yields. A new or yielding session takes one past the
+ * highest live number, so a live session's number never changes under it. */
+async function ownNumber($: EngineInterface) {
+  const others = (await aliveEntries($)).filter(e => e.id !== selfId)
+  const earlier = (e: Entry) => (e.since ?? 0) < since || ((e.since ?? 0) === since && e.id < selfId)
+  if (num && !others.some(e => e.n === num && earlier(e))) return num
+  return Math.max(0, ...others.map(e => e.n ?? 0)) + 1
+}
+
 async function heartbeat($: EngineInterface, closed = false) {
   if (!dir) return
   const cwd = await $.session.cwd()
   const folder = cwd.split(/[\\/]/).filter(Boolean).pop() ?? ''
-  const entry: Entry = { id: selfId, folder, label, seen: await $.clock.now(), since, ...(await gitInfo($, cwd)) }
+  if (!closed) num = await ownNumber($)
+  const entry: Entry = { id: selfId, folder, label, seen: await $.clock.now(), since, n: num, ...(await gitInfo($, cwd)) }
   await $.fs.write(`${reg()}/${selfId}.json`, JSON.stringify(closed ? { ...entry, closed } : entry))
   if (!closed) await refreshSessions($)
 }
@@ -210,11 +224,6 @@ async function setPhase($: EngineInterface, p: Phase) {
     await update($, view, v => ({ ...v, elapsed: 0 }))
     recTimer = $.clock.every(1_000, () => void update($, view, v => ({ ...v, elapsed: v.elapsed + 1 })))
   }
-  if (p === 'speaking' && dir) {
-    // What is spoken: whichever session wrote it, it also left it in `said`.
-    const said = (await $.fs.read(`${dir}/said`).catch(() => '')).trim()
-    await update($, view, v => ({ ...v, said }))
-  }
   await update($, phase, () => p)
 }
 
@@ -249,12 +258,19 @@ async function giveBack($: EngineInterface, text: string, why: string) {
   $.ui.log(`voice-wake: prompt dropped: ${why}`)
 }
 
-/** Have the mic's listener say `text` (and keep it on the band); a toast too, for when speech is off. */
+/** Queue `text` for the mic's listener to speak, after the lines queued before it (see
+ * `reg`). `named`: the listener says "Session n: " first, when more than one session is open. */
+async function queueSpeech($: EngineInterface, text: string, named: boolean) {
+  if (!dir || !(await isEnabled($))) return
+  const at = String(await $.clock.now()).padStart(13, '0')
+  const many = named && (await aliveEntries($)).length > 1
+  await $.fs.write(`${reg()}/say/${at}-${selfId}.json`, JSON.stringify(many ? { text, n: num } : { text }))
+}
+
+/** Have the mic's listener say `text`; a toast too, for when speech is off. */
 async function sayAloud($: EngineInterface, text: string) {
   $.ui.toast(`🎙 ${text}`)
-  if (!dir || !(await isEnabled($))) return
-  await $.fs.write(`${dir}/said`, text)
-  await $.fs.write(`${dir}/say`, text)
+  await queueSpeech($, text, false)
 }
 
 /** «Клод, какая сессия» and «Клод, сессия n»: the numbers are the sessions pane's. */
@@ -263,12 +279,12 @@ async function voiceCommand($: EngineInterface, line: Line) {
   const list = await read($, sessions)
   const spoken = (s: VoiceSession) => s.name.replace(/ · /g, ', ')
   if (line.cmd === 'which') {
-    const i = list.findIndex(s => s.isTarget)
-    return sayAloud($, i < 0 ? 'Voice goes to this session.' : `Voice goes to session ${i + 1}, ${spoken(list[i])}.`)
+    const t = list.find(s => s.isTarget)
+    return sayAloud($, t ? `Voice goes to session ${t.n}, ${spoken(t)}.` : 'Voice goes to this session.')
   }
   const n = line.n ?? 0
-  const chosen = list[n - 1]
-  if (!chosen) return sayAloud($, `There is no session ${n}. There are ${list.length}.`)
+  const chosen = list.find(s => s.n === n)
+  if (!chosen) return sayAloud($, `There is no session ${n}. Open sessions: ${list.map(s => s.n).join(', ')}.`)
   await select($, chosen.id)
   return sayAloud($, `Session ${n}, ${spoken(chosen)}.`)
 }
@@ -366,7 +382,10 @@ async function run($: EngineInterface) {
         }
         if (line.status === 'recording') await setPhase($, 'recording')
         if (line.status === 'transcribing') await setPhase($, 'transcribing')
-        if (line.status === 'speaking') await setPhase($, 'speaking')
+        if (line.status === 'speaking') {
+          await update($, view, v => ({ ...v, said: line.said ?? '' }))
+          await setPhase($, 'speaking')
+        }
         if (line.status === 'busy') busy = true
         if (line.cmd === 'which' || line.cmd === 'session') await voiceCommand($, line)
         if (line.text !== undefined || line.stop || line.cmd === 'clear') await route($, line)
@@ -435,7 +454,8 @@ export const register: Register = on => {
     if (dir) {
       const old = await readJson<Entry>($, `${reg()}/${selfId}.json`)
       label = old?.label ?? ''
-      since = old?.since ?? (await $.clock.now()) // a reload keeps its place in the list
+      since = old?.since ?? (await $.clock.now())
+      num = old?.n ?? 0 // a reload keeps its number
       await heartbeat($)
       await checkInbox($) // marks what waits there as seen
       $.clock.every(HEARTBEAT_MS, () => void heartbeat($))
@@ -458,8 +478,8 @@ export const register: Register = on => {
     return { ...r, sections: [...r.sections, { id: 'voice-wake:speech', text: SPEECH_RULE, scope: 'session' as const }] }
   })
 
-  // The main loop's reply ended: hand its spoken line to the listener (whichever
-  // session's listener holds the mic speaks it).
+  // The main loop's reply ended: queue its spoken line, named by this session's
+  // number (whichever session's listener holds the mic speaks it).
   on('turn.start', async ($, e, next) => {
     if (e.agentId === undefined) runningTurn = e.turnId
     return next(e)
@@ -469,11 +489,7 @@ export const register: Register = on => {
     if (!e.agentId && e.turnId === runningTurn) runningTurn = undefined
     const r = await next(e)
     const say = e.reason === 'answer' && !e.agentId ? spokenLine(e.answer) : undefined
-    if (say && dir && (await isEnabled($))) {
-      // The listener takes `say`; `said` stays for the band while it speaks.
-      await $.fs.write(`${dir}/said`, say)
-      await $.fs.write(`${dir}/say`, say)
-    }
+    if (say) await queueSpeech($, say, true)
     return r
   })
 
@@ -496,18 +512,18 @@ export const register: Register = on => {
       const tags = (s: VoiceSession) => [s.isSelf && 'эта', s.isShown && 'на экране', s.hasMic && 'микрофон'].filter(Boolean).join(', ')
       return {
         text:
-          list.map((s, i) => `${i + 1}. ${s.name}${tags(s) ? ` (${tags(s)})` : ''}${s.isTarget ? ' ← голос сюда' : ''}`).join('\n') ||
+          list.map(s => `${s.n}. ${s.name}${tags(s) ? ` (${tags(s)})` : ''}${s.isTarget ? ' ← голос сюда' : ''}`).join('\n') ||
           'Нет сессий с модом.',
       }
     }
-    const chosen = list[n - 1]
-    if (!chosen) return { text: `Нет сессии №${n}: их ${list.length}.` }
+    const chosen = list.find(s => s.n === n)
+    if (!chosen) return { text: `Нет сессии №${n}. Открыты: ${list.map(s => s.n).join(', ')}.` }
     await select($, chosen.id)
     return { text: `Голосовой ввод теперь идёт в: ${chosen.name}` }
   })
 
-  // The sessions pane: this session first, then the others in the order they
-  // appeared; the number is the one /claude-voice-to and «Клод, сессия n» take, and its hotkey.
+  // The sessions pane, by number: the one /claude-voice-to and «Клод, сессия n» take,
+  // and the hotkey up to 9.
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Button, Text } = $.ui.resolve(e)
     const list = await read($, sessions)
@@ -517,15 +533,15 @@ export const register: Register = on => {
           Куда идёт голос
         </Text>
         <Box flexDirection="column">
-          {list.map((s, i) => (
+          {list.map(s => (
             <Button
               key={s.id}
-              hotkey={i < 9 ? String(i + 1) : undefined}
+              hotkey={s.n >= 1 && s.n <= 9 ? String(s.n) : undefined}
               variant={s.isTarget ? 'primary' : undefined}
               onPress={() => void select($, s.id)}
             >
               {s.isTarget ? '✓ ' : '   '}
-              {`${i + 1}. ${s.name} `}
+              {`${s.n}. ${s.name} `}
               <Text dimColor>
                 {[s.isSelf ? 'эта' : '', s.isShown ? 'на экране' : '', s.hasMic ? '🎙 микрофон' : ''].filter(Boolean).join(' · ')}
               </Text>
