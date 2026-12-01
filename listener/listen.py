@@ -11,7 +11,8 @@ like {"status": "..."}; logs go to stderr.
   python listen.py --selftest   # check the text rules
   python listen.py --say "Hi"   # speak a line with the reply voice (Kokoro)
 
-The mod writes a reply's spoken line to listener/say; the mic loop speaks it
+Every session's mod queues its replies' spoken lines in listener/sessions/say/;
+the mic loop speaks them one by one, oldest first, each with its session's number
 (wake word off meanwhile, so the speaker does not trigger it).
 """
 import json
@@ -61,6 +62,7 @@ DEFAULTS = {
     "speak": True,  # speak the reply's 🔊 line (the mod asks Claude for one on voice prompts)
     "voice": "bf_emma",  # a Kokoro voice: bf_/bm_ British, af_/am_ American
     "speed": 1.0,
+    "say_ttl_sec": 300,  # a reply still unspoken this long (you dictated, the mic moved) is dropped
     "kokoro_model": "models/kokoro/kokoro-v1.0.onnx",
     "kokoro_voices": "models/kokoro/voices-v1.0.bin",
     # Voice goes to the session Claude Desktop shows, read from its log; null = its default place.
@@ -69,14 +71,28 @@ DEFAULTS = {
 }
 
 PUNCT = r"[\s,.!?:;-]*"
-NUMBERS = "один два три четыре пять шесть семь восемь девять".split()
+UNITS = "один два три четыре пять шесть семь восемь девять".split()
+TEENS = "десять одиннадцать двенадцать тринадцать четырнадцать пятнадцать шестнадцать семнадцать восемнадцать девятнадцать".split()
+TENS = "двадцать тридцать сорок пятьдесят шестьдесят семьдесят восемьдесят девяносто".split()
+
+
+def number_words(n):
+    """1..99 in Russian words, as the Vosk vocabulary spells them."""
+    if n < 10:
+        return UNITS[n - 1]
+    if n < 20:
+        return TEENS[n - 10]
+    tens, unit = divmod(n, 10)
+    return " ".join([TENS[tens - 2], *([UNITS[unit - 1]] if unit else [])])
 
 
 def command_phrases():
     """Voice commands after "клод" (no end word): phrase -> the line emitted to the mod.
-    Every word must be in the Vosk vocabulary."""
+    Every word must be in the Vosk vocabulary. Session numbers go to 99: a session keeps
+    its number for good, so they grow."""
     out = {"клод какая сессия": {"cmd": "which"}, "клод сотри": {"cmd": "clear"}, "клод повтори": {"cmd": "repeat"}}
-    for n, word in enumerate(NUMBERS, 1):
+    for n in range(1, 100):
+        word = number_words(n)
         out[f"клод сессия {word}"] = out[f"клод перейди на сессию {word}"] = {"cmd": "session", "n": n}
     return out
 
@@ -125,7 +141,6 @@ def emit(obj):
 
 
 CMD_FILE = HERE / "cmd"  # the mod writes "dictate" or "stop" here (its band's buttons)
-SAY_FILE = HERE / "say"  # the mod writes a reply's spoken line here
 
 
 def take(path):
@@ -143,6 +158,36 @@ def take_cmd():
 
 
 SESSIONS = HERE / "sessions"  # the mod's registry (see mod/hooks/register.tsx)
+# Replies to speak, one file each from any session: <ms, 13 digits>-<session id>.json = {"text", "n"?}.
+SAY_DIR = SESSIONS / "say"
+
+
+def next_reply(spool=SAY_DIR, ttl=300, now=None):
+    """Take the oldest reply from the spool: the line to speak, "Session n: " in front
+    when the file names its session, or None when there is none. A taken file is
+    removed; one older than `ttl` s is dropped unspoken. The mod cannot rename, so a
+    file that is not whole JSON yet is being written: it waits (the order holds),
+    and is dropped if still broken after 2 s."""
+    now = time.time() if now is None else now
+    for p in sorted(spool.glob("*.json")):
+        stamp = p.name.split("-", 1)[0]
+        age = now - int(stamp) / 1000 if stamp.isdigit() else ttl + 1
+        try:
+            msg = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            if age < 2:
+                return None
+            msg = None
+        try:
+            p.unlink()
+        except OSError:
+            return None  # held open just now: next time
+        if not isinstance(msg, dict) or age > ttl or not str(msg.get("text", "")).strip():
+            log(f"reply dropped ({'stale' if age > ttl else 'broken'}): {p.name}")
+            continue
+        text = str(msg["text"]).strip()
+        return f"Session {msg['n']}: {text}" if msg.get("n") else text
+    return None
 # Claude Desktop's log is the only place that says which session is on screen.
 # ponytail: undocumented lines; if a Desktop update changes them, voice falls back
 # to the mic's session (the mod's default) and nothing else breaks.
@@ -269,6 +314,33 @@ def selftest_follow_desktop():
         assert (reg / "focused").read_text(encoding="utf-8") == "cli-c"
 
 
+def selftest_replies():
+    """next_reply on a spool in a temp folder: oldest first, the session named, stale and broken files dropped."""
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as d:
+        spool, now = Path(d), 2_000_000.0
+
+        def put(age, sid, msg):
+            text = msg if isinstance(msg, str) else json.dumps(msg)
+            (spool / f"{int((now - age) * 1000):013d}-{sid}.json").write_text(text, encoding="utf-8")
+
+        put(1, "bbb", {"text": "Second.", "n": 2})
+        put(2, "aaa", {"text": "First.", "n": 1})
+        put(400, "old", {"text": "Stale.", "n": 3})  # older than the ttl
+        put(0.5, "ccc", {"text": "Alone."})  # the only open session: no number
+        assert next_reply(spool, 300, now) == "Session 1: First."
+        assert next_reply(spool, 300, now) == "Session 2: Second."
+        assert next_reply(spool, 300, now) == "Alone."
+        assert next_reply(spool, 300, now) is None
+        assert not list(spool.iterdir())  # all taken or dropped
+        put(1, "aaa", '{"text": "Half')  # still being written: it waits, and so does the next
+        put(0.5, "bbb", {"text": "Next."})
+        assert next_reply(spool, 300, now) is None
+        assert next_reply(spool, 300, now + 5) == "Next."  # broken for 2 s: dropped
+        assert next_reply(spool / "missing", 300, now) is None
+
+
 def desktop_log_path(cfg):
     return Path(cfg["desktop_log"] or Path(os.environ.get("LOCALAPPDATA", "")) / "Claude" / "Logs" / "main.log")
 
@@ -318,6 +390,9 @@ def selftest():
         "Key principles include KISS,", "DRY, YAGNI, statelessness,", "and the CAP theorem."]
     assert speech_pieces("Done.") == ["Done."]
     assert command_phrases()["клод перейди на сессию три"] == {"cmd": "session", "n": 3}
+    assert command_phrases()["клод сессия двадцать три"] == {"cmd": "session", "n": 23}
+    assert [number_words(n) for n in (1, 10, 19, 20, 99)] == ["один", "десять", "девятнадцать", "двадцать", "девяносто девять"]
+    selftest_replies()
     ids = {}
     desktop = [
         "2026-11-09 20:24:29 [info] Mapping internal session local_a1 to CLI session 91c0fcb7-0985",
@@ -362,6 +437,7 @@ def selftest():
     assert heard([p, (False, ""), p, p]) == [None] * 4  # a flicker is not enough
     assert heard([(False, "клод сессия"), (True, "клод сессия три")]) == [None, "клод сессия три"]
     assert heard([(True, "клод текст")]) == ["клод текст"]
+    assert heard([(True, "клод сессия двадцать два")]) == ["клод сессия двадцать два"]  # not "двадцать"
     assert heard([(False, "клод приём"), (False, "клод приём"), (False, "клод приём")]) == [None] * 3  # only stop is early
     assert heard([(True, "клод приём")], whisper="Можете надеяться.") == [None]  # background speech: not the wake phrase
     assert heard([(True, "клод приём")], whisper="Клот, приём.") == ["клод приём"]
@@ -530,7 +606,8 @@ class Listener:
         else:
             heard = f" {json.loads(self.rec.Result()).get('text', '')} "
         self.stop_seen = 0
-        for phrase in (self.wake, self.text_only, self.stop, *self.commands):
+        # Longest first: " клод сессия двадцать " is inside " клод сессия двадцать два ".
+        for phrase in sorted((self.wake, self.text_only, self.stop, *self.commands), key=len, reverse=True):
             if f" {phrase} " in heard:
                 self.rec.Reset()
                 return phrase if self.confirmed(phrase) else None
@@ -645,7 +722,7 @@ class Listener:
     def speak(self, text, mic=None):
         """Speak `text` with Kokoro, piece by piece: the next piece is synthesized
         while one plays. The band's "Замолчать" (cmd "stop") cuts it off, and so
-        does «Клод, стоп» when `mic` (the mic's block queue) is given."""
+        does «Клод, стоп» when `mic` (the mic's block queue) is given. True if cut off."""
         import threading
 
         import sounddevice as sd
@@ -675,8 +752,9 @@ class Listener:
                     emit({"stop": True})
                 if said_stop or take_cmd() == "stop":
                     sd.stop()
-                    return
+                    return True
                 time.sleep(0.02)
+        return False
 
     def toast(self, text, submit):
         if not self.cfg["toast"]:
@@ -712,7 +790,6 @@ def run_mic(cfg):
 
     with sd.InputStream(samplerate=RATE, blocksize=BLOCK, channels=1, dtype="int16", device=cfg["device"], callback=cb):
         take_cmd()  # a press left over from an earlier run
-        take(SAY_FILE)  # a reply from before this run: stale
         emit({"status": "ready"})
         log("listening; say the wake word")
         while True:
@@ -726,25 +803,27 @@ def run_mic(cfg):
             if command and command["cmd"] != "repeat":
                 log(f"command: {phrase}")
                 lst.beep(440)
-                emit(command)  # the mod answers "which" and "session" through SAY_FILE
+                emit(command)  # the mod answers "which" and "session" through the reply queue
                 continue
             woke = phrase in (lst.wake, lst.text_only)
             pressed = take_cmd() == "dictate"
-            say = take(SAY_FILE) or (command and lst.last_said)
-            if say and cfg["speak"]:
-                log(f"say: {say!r}")
-                emit({"status": "speaking"})
-                try:
-                    lst.speak(say, q)
-                except Exception as e:  # no model, no audio device: keep listening
-                    log(f"speak failed: {e}")
-            elif woke or pressed:
+            if woke or pressed:  # before the queue: replies wait while you dictate
                 log(f"wake phrase: {phrase}" if woke else "dictate button")
                 if pressed:
                     lst.history.clear()  # the preroll is for the wake phrase, not a button
                 lst.handle(blocks(), insert_only=phrase == lst.text_only)
             else:
-                continue
+                say = (command and lst.last_said) or next_reply(ttl=cfg["say_ttl_sec"])
+                if not say or not cfg["speak"]:
+                    continue
+                log(f"say: {say!r}")
+                emit({"status": "speaking", "said": say})
+                try:
+                    if lst.speak(say, q):  # «Клод, стоп» or «Замолчать»: the queued replies go too
+                        while next_reply(ttl=cfg["say_ttl_sec"]):
+                            pass
+                except Exception as e:  # no model, no audio device: keep listening
+                    log(f"speak failed: {e}")
             while not q.empty():  # drop audio captured while busy (incl. our beeps and speech)
                 q.get_nowait()
             lst.rec.Reset()
